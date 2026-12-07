@@ -1,0 +1,287 @@
+KK WEBMART CRM — WhatsApp follow-up reminders
+
+IMPLEMENTATION AND CURRENT STATE
+
+The existing Pipeline is the follow-up source: crm_leads.id is the follow-up ID.
+There is one current follow-up per lead, as before; reminder history survives
+rescheduling. users/business_users provide employee identity and membership;
+customers remains the converted-client table. No duplicate CRM module was added.
+
+Existing date-only follow-ups are preserved. Set a time in the Pipeline lead form
+to activate scheduling. Dates shown to people are Asia/Kolkata. follow_up_at,
+scheduled_at, processing_at, next_retry_at, sent_at and reminder history timestamps
+are UTC. The legacy follow_up DATE remains the local calendar date for existing
+Pipeline filters. Follow-up status is Scheduled, Completed, Cancelled or Deleted.
+Deleted is a soft deletion of the follow-up, not deletion of the lead/customer.
+
+Automatic sending defaults to DISABLED. The user reports the reminder template
+is now approved without a button. The supplied screenshot confirms template
+customer_followup_reminder, language en_US, static header and six body variables.
+New settings now default to en_US. Existing saved settings are retained; verify
+the approved language in any older VPS installation. A one-hour-only setup no longer requires a second template.
+Leave the generic template blank if it is not approved. Only on-time one-hour
+reminders can then send; late/short-notice/delayed retry messages become Skipped
+with an explicit reason instead of using inaccurate wording. Admin test sending
+also supports the one-hour-only setup. Local recipient numbers are not configured.
+No real WhatsApp messages were sent during implementation or tests. No VPS login
+or server filesystem path was supplied, so deployment and crontab installation
+have NOT been performed. waba.kkwebmart.in is the messaging service domain; it is
+not enough to determine the Billing CRM's Ubuntu filesystem path.
+
+FEATURES
+
+- Persistent queue and snapshots for Pending, Processing, Accepted, Delivered,
+  Read, Failed, Cancelled and Skipped; indexed due queue and business history.
+- Lead-form reminder toggle (on by default), time, remarks, status, timing override,
+  calculated reminder time and recipient preview. Pipeline list shows job status.
+- Settings & Hub > Follow-up Reminder Settings: enable, interval, employee routing,
+  admin fallback, retries, batch size, approved templates, language and staff phones.
+- Pipeline > Reminder Logs: search, employee/status/IST date filters, 25-row pages,
+  recipient, appointment/due/sent times, retry count, errors and manual retry.
+- Staff retain only My Dashboard and Pipeline. Reminder settings/logs/tests/retries
+  require business administrator access; mutations require POST and session CSRF.
+- Unassigned follow-ups go to the configured administrator if fallback is enabled.
+  If employee routing is disabled, admin fallback is used. An assigned employee
+  with an invalid/missing WhatsApp number fails visibly instead of silently routing
+  elsewhere. A saved employee number is separate from the customer's mobile.
+- Initial attempt plus at most three retries: 5, 10, then 15 minutes after each
+  respective failed attempt. Retries stop at the appointment time. Only definite
+  transient rejections/pre-connect failures automatically retry. Permanent failures
+  require corrective action; the administrator must confirm correction to retry.
+- Database advisory lock prevents competing workers. Lead-row locks serialize
+  scheduling/reassignment/cancellation; claims persist before network dispatch.
+- Transport timeouts, malformed success responses and uncertain gateway failures
+  do not automatically retry. Interrupted Processing jobs become ambiguous Failed.
+  Check the provider console for acceptance before taking further action. The
+  gateway does not expose a verified idempotency/reconciliation contract here;
+  exactly-once delivery cannot be promised across external network failures.
+- Accepted means a valid 2xx response with a message ID, not handset delivery.
+- Optional HMAC-verified, Meta-compatible delivery webhook; no unsigned callbacks.
+- 5-second connection / 20-second request timeout and TLS certificate validation.
+- Existing WhatsApp sendTemplate transport is reused. Reminder sends require an
+  explicitly saved server key (no hardcoded fallback for this new feature).
+  WhatsApp keys are removed from the affected settings/current-user JSON responses
+  and frontend fields; blank key input preserves the stored key.
+
+FILES
+
+New:
+  database/followup_reminders.sql
+  includes/FollowupReminders.php
+  includes/ReminderWebhook.php
+  api/reminder_actions.php
+  api/reminder_webhook.php
+  assets/js/reminders.js
+  cron/migrate_followup_reminders.php
+  cron/followup_reminder.php
+  cron/print_cron.sh
+  cron/followup-logrotate.conf
+  cron/.htaccess
+  scratch/test_followup_reminders.php
+  scratch/test_reminder_ui.js
+  docs/followup-reminders.txt
+
+Modified:
+  includes/Pipeline.php
+  includes/WhatsApp.php
+  api/api.php
+  assets/js/app.js
+  assets/js/pipeline.js
+  index.php
+  scratch/test_pipeline.php
+
+DATABASE MIGRATION
+
+The complete SQL is database/followup_reminders.sql. It adds nullable scheduling
+fields to crm_leads, a dedicated users.whatsapp_number, settings, queue/history
+and indexes. It does not delete customers/leads or invent times for old follow-ups.
+
+Use the PHP migration runner; it checks existing columns/indexes before ALTER,
+so rerunning is safe. Executing the raw ALTER statements twice is not idempotent.
+
+  php cron/migrate_followup_reminders.php
+
+The migration has been applied to this local workspace's database. Run it again
+on the VPS database after backing up. The cron worker never runs schema migration.
+
+UBUNTU DEPLOYMENT
+
+1. Identify the actual Billing CRM deployment folder, not just the WABA gateway
+   folder. Use the hosting panel's document-root setting, or inspect the deployed
+   files. After upload, this read-only command can help locate the worker:
+
+     sudo find /var/www /home /opt -type f -path '*/cron/followup_reminder.php' 2>/dev/null
+
+   Change into the correct Billing project directory. All following relative
+   commands run there. Do not point cron at a URL or at the Windows XAMPP path.
+
+2. Back up the existing files and MySQL database. Upload all new/modified files.
+   Keep automatic reminders disabled while configuring templates and recipients.
+   Ensure PHP CLI has PDO MySQL, cURL and mbstring and uses the correct database
+   credentials in the existing config/db.php. Install/enable the distro's cron,
+   util-linux (flock), logrotate and CA certificate packages if absent.
+
+     php -m
+     php cron/migrate_followup_reminders.php
+
+3. Create a dedicated non-root user (or adapt these commands to an existing CRM
+   service user). Give it read/traverse access to the deployed application and
+   config, but not write access to application source. Do not expose database
+   credentials in shell commands or make config world-readable.
+
+     sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin crm-reminders
+     sudo install -d -o crm-reminders -g crm-reminders -m 0750 /var/lib/kkwebmart-crm
+     sudo install -d -o crm-reminders -g crm-reminders -m 0750 /var/log/kkwebmart-crm
+
+   Skip useradd if this account already exists. Arrange source/config read access
+   using your deployment group or ACLs. Ensure this user's PHP CLI can connect to
+   the database independently of browser sessions. Use a restricted application
+   DB account suitable for your existing application's migration/runtime model.
+
+4. Reuse the existing saved businesses.waba_api_key, or provide CRM_WABA_API_KEY
+   in the worker environment. Multi-business override: CRM_WABA_API_KEY_<businessId>.
+   A service-user crontab does not inherit an interactive shell's environment.
+   Prefer the already configured server database value. For environment secrets,
+   use a protected server-side launcher/environment file outside the document root;
+   do not put tokens in public code, frontend JS, cron logs or shell history.
+
+5. Generate the EXACT cron line from the actual deployed path:
+
+     bash cron/print_cron.sh
+
+   The script prints (with the real absolute paths substituted):
+
+     * * * * * /usr/bin/flock -n /var/lib/kkwebmart-crm/followup.lock "/absolute/path/to/php" "/actual/Billing/cron/followup_reminder.php" >> /var/log/kkwebmart-crm/followup.log 2>&1
+
+   This example is structural, not a claim about your unknown server path. Copy
+   the exact generated line into the service-user crontab; preserve existing jobs:
+
+     sudo crontab -u crm-reminders -e
+     sudo systemctl enable --now cron
+
+   A user crontab has no username column. Cron runs every minute after reboot.
+   flock and the database advisory lock both prevent overlapping workers. Pending
+   jobs recover after downtime if the appointment has not passed; expired jobs
+   become Skipped. No browser, Node, Redis, PM2 or other automation is needed.
+
+6. Install log rotation (adapt the su line if using a different service account):
+
+     sudo install -m 0644 cron/followup-logrotate.conf /etc/logrotate.d/kkwebmart-crm-followup
+     sudo logrotate --debug /etc/logrotate.d/kkwebmart-crm-followup
+
+   Only aggregate processed counts/general errors go to the cron log. Detailed
+   safe status/error information is in the administrator-only Reminder Logs page.
+
+7. Block HTTP access to /cron/, /scratch/ and deployment-only files in your web
+   server. cron/.htaccess covers Apache with overrides enabled. For Nginx, add
+   deny-all location rules using your actual URL base (e.g. /Billing/cron/ if the
+   application is mounted under /Billing). The worker/migrator also reject all
+   non-CLI invocations. Do not block the optional webhook route.
+
+8. After template approval, configure the settings below, save staff numbers and
+   admin fallback, then use “Send test to saved admin number” deliberately. This
+   button sends a REAL message only after confirmation, never to a customer.
+   Enable reminders after verifying the test and cron logs. Schedule a test lead
+   assigned to your own staff account and inspect Reminder Logs. Browser visual
+   review and provider end-to-end acceptance must be done in this deployment.
+
+WHATSAPP TEMPLATE CONFIGURATION
+
+Submit these through your existing WABA/Meta template management. Category Utility
+is requested but subject to Meta approval/reclassification. Do not enable sending
+until the template being used and its language are approved. Copy exact approved names
+and language code into settings (English can be en or en_US depending on approval).
+
+Template 1: customer_followup_reminder
+Static header: Customer Follow-up Reminder
+Body:
+
+Hello {{1}},
+
+This is a reminder for your upcoming customer follow-up.
+
+*Customer Name:* {{2}}
+*Phone Number:* {{3}}
+*Follow-up Date:* {{4}}
+*Follow-up Time:* {{5}}
+*Remarks:* {{6}}
+
+Your scheduled follow-up is in 1 hour. Please contact the customer on time.
+
+Static footer: Automated reminder from KK WEBMART CRM
+
+Template 2 (suggested name): customer_followup_upcoming
+Use the same static header, footer and first six variables/body lines, but replace
+the final sentence with:
+
+Your customer follow-up is approaching. Please contact the customer at the scheduled time.
+
+Both templates use SIX BODY text parameters, in this order:
+  1. Staff/admin name
+  2. Customer/lead name
+  3. Customer phone (for reference only, never used as the send destination)
+  4. Follow-up date, e.g. 10 December 2026
+  5. Follow-up time, e.g. 03:00 PM (Asia/Kolkata)
+  6. Follow-up remarks, or No additional remarks.
+
+No dynamic header, footer or URL button is configured. The optional URL button
+was omitted to avoid an unapproved parameter mismatch. Staff access appointments
+through their authenticated Pipeline. Do not add a dynamic template button unless
+the server parameter configuration is extended to match the approved template.
+
+The one-hour template is used only when 59–60 minutes remain on the initial send
+(the one-minute cron tolerance). Otherwise the generic template avoids inaccurate
+“in 1 hour” wording, including short-notice appointments, other configured intervals,
+retry attempts and downtime recovery. Settings allow 15/30/60/120/1440 minutes.
+
+Provider payload reuses the existing https://waba.kkwebmart.in/api/v1/messages
+integration with body components only. The gateway rejects requests containing
+both params and components; the shared request builder now enforces exclusivity.
+Params-only callers remain supported. The gateway's live
+template response and webhook forwarding contract were not available to validate
+without approved templates/provider access. Verify a deliberate admin test before
+enabling production scheduling. Do not change the endpoint to graph.facebook.com
+without implementing its different authentication/payload contract.
+
+OPTIONAL VERIFIED DELIVERY WEBHOOK
+
+api/reminder_webhook.php supports Meta's raw JSON statuses payload and
+X-Hub-Signature-256 HMAC-SHA256 signature using the Meta app secret. Configure on
+the web server, outside source control:
+
+  CRM_WABA_WEBHOOK_APP_SECRET
+  CRM_WABA_WEBHOOK_VERIFY_TOKEN
+
+Register https://YOUR-BILLING-DOMAIN/BASE/api/reminder_webhook.php and subscribe to
+the appropriate message status events. GET verification echoes hub.challenge only
+for the configured token; POST requires the exact body signature. Without both
+environment values the endpoint returns 503 (disabled). Duplicate/delayed events
+cannot downgrade Read. Provider-reported delivery failures do not blindly resend.
+
+If waba.kkwebmart.in does not forward the original Meta body AND verifiable
+signature, leave this disabled. Obtain its documented signing contract and add a
+verified adapter; never accept an unsigned “delivered” callback. Until configured,
+successful jobs stay Accepted. Approved live webhook behavior remains a manual
+deployment verification, not a tested provider integration.
+
+Meta references:
+  https://developers.facebook.com/docs/graph-api/webhooks/getting-started
+  https://developers.facebook.com/docs/graph-api/reference/whats-app-business-account/message_templates/
+
+TESTING
+
+  php scratch/test_followup_reminders.php
+  php scratch/test_pipeline.php
+  node scratch/test_reminder_ui.js
+
+75 reminder integration checks pass with isolated temporary MySQL databases,
+fake time and mock transport. Coverage includes migration preservation/idempotence,
+all requested appointment/retry/routing/downtime/concurrency/webhook scenarios,
+all configurable intervals, batch limits, provider response classification and
+history filters. 50 existing Pipeline/role checks pass. 21 UI render/format/role
+smoke checks pass. PHP/JS syntax validation passes. Node is used only for this
+optional development test; it is NOT a production dependency.
+
+No customer or live staff messages were sent; no provider template was submitted.
+Real browser visual review, live provider acceptance, gateway webhook compatibility
+and cron installation on the Ubuntu VPS remain deployment checks.
